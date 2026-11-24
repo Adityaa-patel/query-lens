@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# generated demo database
+demo.db
+demo.db-wal
+demo.db-shm
+*.db
+*.db-wal
+*.db-shm
+
+.env
+.DS_Store

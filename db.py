@@ -1,0 +1,126 @@
+"""sqlite plumbing for query-lens.
+
+The demo database is intentionally under-indexed: only primary keys exist. That
+is what makes the advisor and the before/after benchmark interesting.
+"""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from pathlib import Path
+
+DB_PATH = Path(os.environ.get("QL_DB", Path(__file__).with_name("demo.db")))
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL,
+    email      TEXT NOT NULL,
+    country    TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS products (
+    id          INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL,
+    category    TEXT NOT NULL,
+    price_cents INTEGER NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS orders (
+    id          INTEGER PRIMARY KEY,
+    user_id     INTEGER NOT NULL,
+    status      TEXT NOT NULL,
+    total_cents INTEGER NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS order_items (
+    id         INTEGER PRIMARY KEY,
+    order_id   INTEGER NOT NULL,
+    product_id INTEGER NOT NULL,
+    quantity   INTEGER NOT NULL,
+    unit_cents INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id         INTEGER PRIMARY KEY,
+    user_id    INTEGER NOT NULL,
+    kind       TEXT NOT NULL,
+    payload    TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+"""
+
+TABLES = ["users", "products", "orders", "order_items", "events"]
+
+
+class Connection(sqlite3.Connection):
+    """Close the handle when a `with` block ends, not just commit."""
+
+    def __exit__(self, *exc_info):
+        try:
+            return super().__exit__(*exc_info)
+        finally:
+            self.close()
+
+
+def connect(*, readonly: bool = False, autocommit: bool = False) -> sqlite3.Connection:
+    conn = sqlite3.connect(
+        DB_PATH,
+        timeout=10,
+        isolation_level=None if autocommit else "",
+        factory=Connection,
+    )
+    conn.row_factory = sqlite3.Row
+    if readonly:
+        conn.execute("PRAGMA query_only=1")
+    return conn
+
+
+def init() -> None:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with connect() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(SCHEMA)
+
+
+def is_seeded() -> bool:
+    if not DB_PATH.exists():
+        return False
+    try:
+        with connect(readonly=True) as conn:
+            row = conn.execute("SELECT COUNT(*) AS n FROM orders").fetchone()
+            return row["n"] > 0
+    except sqlite3.Error:
+        return False
+
+
+def row_count(conn: sqlite3.Connection, table: str) -> int:
+    return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+
+def schema_snapshot() -> list[dict]:
+    """Tables, columns and indexes for the sidebar."""
+    with connect(readonly=True) as conn:
+        tables = []
+        for table in TABLES:
+            columns = [
+                {"name": row["name"], "type": row["type"], "pk": bool(row["pk"])}
+                for row in conn.execute(f"PRAGMA table_info({table})")
+            ]
+            indexes = []
+            for index in conn.execute(f"PRAGMA index_list({table})"):
+                columns_in_index = [
+                    info["name"] for info in conn.execute(f"PRAGMA index_info('{index['name']}')")
+                ]
+                indexes.append({"name": index["name"], "columns": columns_in_index})
+            tables.append({
+                "name": table,
+                "rows": row_count(conn, table),
+                "columns": columns,
+                "indexes": indexes,
+            })
+        return tables
