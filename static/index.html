@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>query-lens</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="mark"></span>
+      query-lens
+      <small>sqlite studio</small>
+    </div>
+    <div class="spacer"></div>
+    <div class="db-meta" id="db-meta"></div>
+    <button id="reset-btn" class="ghost">reset demo db</button>
+  </header>
+
+  <div class="app">
+    <aside class="sidebar">
+      <div class="side-head">
+        <span>schema</span>
+        <button class="ghost" id="refresh-btn" title="Reload schema" style="padding:0 6px">↻</button>
+      </div>
+      <div id="schema"></div>
+
+      <div class="side-section">
+        <div class="side-head">recent queries</div>
+        <div class="recent" id="recent"></div>
+      </div>
+    </aside>
+
+    <section class="main">
+      <div class="editor-wrap">
+        <div class="editor-bar">
+          <button class="primary" id="run-btn">Run</button>
+          <span class="kbd">Ctrl</span><span class="kbd">↵</span>
+          <select id="examples" title="Load an example query"></select>
+          <div class="spacer"></div>
+          <span class="kbd">rows capped at 200, timings are wall clock</span>
+        </div>
+        <textarea id="sql" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+      </div>
+
+      <div class="output">
+        <div class="tabs">
+          <button class="tab active" data-tab="results">Results <span class="badge" id="rows-badge">0</span></button>
+          <button class="tab" data-tab="plan">Plan</button>
+          <button class="tab" data-tab="advice">Advisor <span class="badge" id="advice-badge">0</span></button>
+          <div class="tab-meta" id="meta"></div>
+        </div>
+
+        <div class="panel active" id="panel-results"></div>
+        <div class="panel" id="panel-plan"></div>
+        <div class="panel" id="panel-advice"></div>
+      </div>
+    </section>
+  </div>
+
+  <div class="toast" id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
