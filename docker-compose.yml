@@ -1,0 +1,11 @@
+services:
+  query-lens:
+    build: .
+    ports:
+      - "8790:8790"
+    environment:
+      QL_DB: /data/demo.db
+      RELOAD: "0"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
