@@ -1,0 +1,106 @@
+# query-lens
+
+A local workbench for looking at how SQLite actually runs your query: the query
+plan, the rows it scanned, and which index would have helped. There is a button
+that creates a candidate index in a throwaway transaction and runs the query
+again, so the before/after numbers are measured rather than guessed.
+
+It comes with a demo database so there is something slow to look at on the first
+launch.
+
+## Run it
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate           # windows: .venv\Scripts\activate
+pip install -r requirements.txt
+python run.py
+```
+
+Open http://127.0.0.1:8790.
+
+The first start builds `demo.db` (about 200k rows) and takes a few seconds.
+Docker works too:
+
+```bash
+docker compose up --build
+```
+
+## The demo database
+
+| table | rows | notes |
+| --- | ---: | --- |
+| users | 8,000 | country, signup date |
+| products | 800 | category, price |
+| orders | 40,000 | user_id, status, total, created_at |
+| order_items | 90,000 | order_id, product_id, quantity |
+| events | 60,000 | user_id, kind, json payload |
+
+Only primary keys exist. Every foreign key, status and date column is
+unindexed, which is what gives the planner something to complain about.
+
+`reset demo db` in the header drops the rows and regenerates them with the same
+seed.
+
+## The three tabs
+
+**Results** runs the query (capped at 200 rows) and shows the wall-clock time.
+
+**Plan** renders `EXPLAIN QUERY PLAN` as an indented tree with a weight bar per
+step. SQLite does not expose per-node timings, so the bar widths are a heuristic
+based on the plan shape; the millisecond number is real.
+
+**Advisor** parses the query with sqlglot and proposes one composite index per
+table: equality columns first, then range, then sort/group columns. Primary key
+columns are skipped. Each card has a `Test in sandbox` button.
+
+The sandbox opens a connection, `BEGIN`, creates the index, runs the query three
+times, takes the median, and rolls back. Nothing is persisted.
+
+## Measured examples
+
+From a run on the demo database (times vary with the machine and page cache):
+
+| query | before | after | result |
+| --- | ---: | ---: | --- |
+| `WHERE user_id = 1234 ORDER BY created_at DESC LIMIT 20` | 2.75 ms | 0.02 ms | 142× faster |
+| `WHERE kind = 'checkout' AND created_at > '2026-05-01'` | 21.2 ms | 0.59 ms | 36× faster |
+| `WHERE created_at >= '2026-01-01' GROUP BY status` | 13.0 ms | 110.3 ms | 8.5× slower |
+
+The third one is not a bug in the benchmark. The advisor proposes
+`(created_at, status)`, the planner uses it, and then has to chase rows in the
+index to group them. A sequential scan was cheaper. The UI shows the regression
+instead of hiding it. Treat the suggestions as a starting point, not an answer.
+
+## API
+
+| method | path | |
+| --- | --- | --- |
+| `POST` | `/api/run` | `{sql}` returns rows, timing, plan, suggestions |
+| `POST` | `/api/benchmark` | `{sql, ddl}` runs the index-in-sandbox test |
+| `GET` | `/api/schema` | tables, columns, indexes, sqlite version |
+| `POST` | `/api/reset` | regenerate the demo database |
+
+Only `SELECT` / `WITH` statements are accepted, and the query connection is
+opened with `PRAGMA query_only`.
+
+## Layout
+
+```
+app.py       routes and query validation
+db.py        sqlite connection handling and schema snapshot
+seed.py      demo data generator
+plans.py     EXPLAIN QUERY PLAN -> tree with weights
+advisor.py   sqlglot analysis -> CREATE INDEX suggestions
+static/      the UI, no build step
+```
+
+## Not built yet
+
+- PostgreSQL. The plan parser is SQLite-only; `EXPLAIN (ANALYZE, BUFFERS,
+  FORMAT JSON)` returns a different shape and needs its own renderer.
+- Schema diff / migration generation. It was in the original sketch and I did
+  not get to it.
+- Execution stats per plan node. SQLite does not provide them, which is why the
+  bars are estimated.
+- Saved queries beyond the browser's localStorage history.
