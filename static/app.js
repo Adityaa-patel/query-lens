@@ -32,6 +32,7 @@ const state = {
   tab: "results",
   expanded: new Set(["orders"]),
   history: loadHistory(),
+  diff: null,
 };
 
 /* ------------------------------------------------------------------ utils */
@@ -281,6 +282,160 @@ async function benchmark(ddl, button) {
   }
 }
 
+/* ------------------------------------------------------------ schema diff */
+
+let schemaPanelReady = false;
+
+async function loadCurrentDdl(side) {
+  try {
+    const { ddl } = await api("/api/schema/ddl");
+    const target = $(`#diff-${side}`);
+    if (target) target.value = ddl;
+    return ddl;
+  } catch (error) {
+    toast(`Could not read live schema: ${error.message}`, true);
+    return "";
+  }
+}
+
+async function ensureSchemaPanel() {
+  if (schemaPanelReady) return;
+  schemaPanelReady = true;
+
+  $("#panel-schema").innerHTML = `
+    <div class="diff-wrap">
+      <div class="diff-toolbar">
+        <button class="primary" id="diff-compare">Compare A → B</button>
+        <button class="ghost" id="diff-current-a">A = live db</button>
+        <button class="ghost" id="diff-current-b">B = live db</button>
+        <button class="ghost" id="diff-swap">swap</button>
+        <div class="spacer"></div>
+        <span class="note">empty side = live database</span>
+      </div>
+      <div class="diff-editors">
+        <div class="diff-editor">
+          <label>A · from</label>
+          <textarea id="diff-a" spellcheck="false"></textarea>
+        </div>
+        <div class="diff-editor">
+          <label>B · to</label>
+          <textarea id="diff-b" spellcheck="false"></textarea>
+        </div>
+      </div>
+      <div id="diff-output">
+        <div class="empty-state">Compare two schemas to see changes and a migration script.</div>
+      </div>
+    </div>`;
+
+  const ddl = await loadCurrentDdl("a");
+  if (ddl) $("#diff-b").value = ddl;
+}
+
+function migrationText(result, kind) {
+  const statements = result.migration[kind];
+  if (!statements.length) return "-- no statements";
+  return statements
+    .map((statement) => `-- ${statement.note}${statement.destructive ? " (destructive)" : ""}\n${statement.sql}`)
+    .join("\n\n");
+}
+
+function renderDiff(result) {
+  const output = $("#diff-output");
+  const changes = result.changes;
+  const added = changes.added_tables.length;
+  const removed = changes.removed_tables.length;
+  const changed = changes.tables.length;
+
+  const identical = added + removed + changed === 0 && result.warnings.length === 0;
+  if (identical) {
+    output.innerHTML = `<div class="empty-state">The two schemas are identical.</div>`;
+    return;
+  }
+
+  const summary = `
+    <div class="diff-summary">
+      <span class="pill ${added ? "good" : ""}">+${added} table${added === 1 ? "" : "s"}</span>
+      <span class="pill ${removed ? "bad" : ""}">−${removed} table${removed === 1 ? "" : "s"}</span>
+      <span class="pill ${changed ? "" : "good"}">${changed} changed table${changed === 1 ? "" : "s"}</span>
+      ${result.destructive_count ? `<span class="pill bad">${result.destructive_count} destructive statement${result.destructive_count === 1 ? "" : "s"}</span>` : ""}
+    </div>`;
+
+  const warnings = result.warnings.map((warning) => `<div class="diff-warning">${esc(warning)}</div>`).join("");
+
+  const cards = changes.tables.map((table) => {
+    const lines = [];
+    table.added_columns.forEach((column) => {
+      lines.push(`<div class="change add"><span class="tag">+</span>${esc(column.name)} ${esc(column.type)}</div>`);
+    });
+    table.removed_columns.forEach((name) => {
+      lines.push(`<div class="change remove"><span class="tag">−</span>${esc(name)}</div>`);
+    });
+    table.changed_columns.forEach((column) => {
+      lines.push(`<div class="change mod"><span class="tag">~</span>${esc(column.name)}: ${esc(column.differences.join(", "))}</div>`);
+    });
+    table.added_indexes.forEach((index) => {
+      lines.push(`<div class="change add"><span class="tag">+idx</span>${esc(index.name)} (${esc(index.columns.join(", "))})</div>`);
+    });
+    table.removed_indexes.forEach((index) => {
+      lines.push(`<div class="change remove"><span class="tag">−idx</span>${esc(index.name)} (${esc(index.columns.join(", "))})</div>`);
+    });
+    return `<div class="diff-card"><h5>${esc(table.name)}</h5>${lines.join("")}</div>`;
+  }).join("");
+
+  const addedTableNote = added
+    ? `<div class="diff-card"><h5>new tables</h5>${changes.added_tables.map((name) => `<div class="change add">${esc(name)}</div>`).join("")}</div>`
+    : "";
+  const removedTableNote = removed
+    ? `<div class="diff-card"><h5>dropped tables</h5>${changes.removed_tables.map((name) => `<div class="change remove">${esc(name)}</div>`).join("")}</div>`
+    : "";
+
+  const upHtml = result.migration.up.length
+    ? result.migration.up.map((statement) => `<span class="${statement.destructive ? "destructive" : ""}">${esc(statement.sql)}</span>`).join("\n")
+    : "-- no statements";
+  const downHtml = result.migration.down.length
+    ? result.migration.down.map((statement) => `<span class="${statement.destructive ? "destructive" : ""}">${esc(statement.sql)}</span>`).join("\n")
+    : "-- no statements";
+
+  output.innerHTML = `
+    ${summary}
+    ${warnings}
+    ${removedTableNote}
+    ${addedTableNote}
+    ${cards}
+    <div class="migrations">
+      <div class="migrate">
+        <h6>UP <button class="ghost" data-copy-migration="up">copy</button></h6>
+        <pre>${upHtml}</pre>
+      </div>
+      <div class="migrate">
+        <h6>DOWN <button class="ghost" data-copy-migration="down">copy</button></h6>
+        <pre>${downHtml}</pre>
+      </div>
+    </div>`;
+}
+
+async function compareSchemas() {
+  const button = $("#diff-compare");
+  button.disabled = true;
+  button.textContent = "Comparing…";
+  try {
+    const result = await api("/api/schema/diff", {
+      method: "POST",
+      body: JSON.stringify({
+        left_sql: $("#diff-a").value,
+        right_sql: $("#diff-b").value,
+      }),
+    });
+    state.diff = result;
+    renderDiff(result);
+  } catch (error) {
+    $("#diff-output").innerHTML = `<div class="error">${esc(error.message)}</div>`;
+  } finally {
+    button.disabled = false;
+    button.textContent = "Compare A → B";
+  }
+}
+
 /* ------------------------------------------------------------------ query */
 
 function updateMeta(data) {
@@ -330,6 +485,7 @@ function switchTab(name) {
   state.tab = name;
   $$(".tab").forEach((tab) => tab.classList.toggle("active", tab.dataset.tab === name));
   $$(".panel").forEach((panel) => panel.classList.toggle("active", panel.id === `panel-${name}`));
+  if (name === "schema") ensureSchemaPanel();
 }
 
 /* ------------------------------------------------------------------- wire */
@@ -403,6 +559,33 @@ function bind() {
     if (copy) {
       navigator.clipboard.writeText(copy.dataset.copy)
         .then(() => toast("Copied"))
+        .catch(() => toast("Clipboard unavailable", true));
+    }
+  });
+
+  $("#panel-schema").addEventListener("click", (event) => {
+    if (event.target.closest("#diff-compare")) {
+      compareSchemas();
+      return;
+    }
+    const currentA = event.target.closest("#diff-current-a");
+    const currentB = event.target.closest("#diff-current-b");
+    if (currentA || currentB) {
+      const side = currentA ? "a" : "b";
+      loadCurrentDdl(side).then(() => toast(`Loaded live schema into ${side.toUpperCase()}`));
+      return;
+    }
+    if (event.target.closest("#diff-swap")) {
+      const a = $("#diff-a").value;
+      $("#diff-a").value = $("#diff-b").value;
+      $("#diff-b").value = a;
+      return;
+    }
+    const copy = event.target.closest("[data-copy-migration]");
+    if (copy && state.diff) {
+      const text = migrationText(state.diff, copy.dataset.copyMigration);
+      navigator.clipboard.writeText(text)
+        .then(() => toast("Migration copied"))
         .catch(() => toast("Clipboard unavailable", true));
     }
   });
