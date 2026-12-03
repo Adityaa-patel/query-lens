@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 import advisor
 import db
 import plans
+import schemadiff
 import seed
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -124,6 +125,11 @@ class BenchIn(BaseModel):
     ddl: str
 
 
+class DiffIn(BaseModel):
+    left_sql: str = ""
+    right_sql: str = ""
+
+
 def _time_runs(conn: sqlite3.Connection, statement: str, runs: int = 3) -> float:
     conn.execute(statement).fetchmany(1000)  # warm the page cache
     samples = []
@@ -183,6 +189,19 @@ async def api_schema() -> dict[str, Any]:
         "database": db.DB_PATH.name,
         "size_bytes": db.DB_PATH.stat().st_size if db.DB_PATH.exists() else 0,
     }
+
+
+@app.get("/api/schema/ddl")
+async def api_schema_ddl() -> dict[str, Any]:
+    return {"ddl": await asyncio.to_thread(schemadiff.current_ddl)}
+
+
+@app.post("/api/schema/diff")
+async def api_schema_diff(payload: DiffIn) -> dict[str, Any]:
+    try:
+        return await asyncio.to_thread(schemadiff.compare, payload.left_sql, payload.right_sql)
+    except sqlite3.Error as exc:
+        raise HTTPException(400, f"could not read that schema: {exc}") from exc
 
 
 @app.post("/api/reset")
