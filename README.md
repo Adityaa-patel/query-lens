@@ -5,6 +5,8 @@ plan, the rows it scanned, and which index would have helped. There is a button
 that creates a candidate index in a throwaway transaction and runs the query
 again, so the before/after numbers are measured rather than guessed.
 
+The fourth tab diffs two schemas and writes an ordered UP/DOWN migration script.
+
 It comes with a demo database so there is something slow to look at on the first
 launch.
 
@@ -57,6 +59,15 @@ columns are skipped. Each card has a `Test in sandbox` button.
 The sandbox opens a connection, `BEGIN`, creates the index, runs the query three
 times, takes the median, and rolls back. Nothing is persisted.
 
+**Schema diff** takes two DDL scripts (or one script and the live database, if
+you leave a side empty) and reports added, removed and changed tables, columns
+and indexes. It then writes an UP script and a DOWN script in the right order:
+indexes are dropped before their columns, and new tables are created before
+their indexes.
+
+SQLite cannot change a column type in place, so those differences show up as
+warnings asking for a table rebuild rather than a fake `ALTER`.
+
 ## Measured examples
 
 From a run on the demo database (times vary with the machine and page cache):
@@ -79,6 +90,8 @@ instead of hiding it. Treat the suggestions as a starting point, not an answer.
 | `POST` | `/api/run` | `{sql}` returns rows, timing, plan, suggestions |
 | `POST` | `/api/benchmark` | `{sql, ddl}` runs the index-in-sandbox test |
 | `GET` | `/api/schema` | tables, columns, indexes, sqlite version |
+| `GET` | `/api/schema/ddl` | the live schema as a create script |
+| `POST` | `/api/schema/diff` | `{left_sql, right_sql}` → changes + migration |
 | `POST` | `/api/reset` | regenerate the demo database |
 
 Only `SELECT` / `WITH` statements are accepted, and the query connection is
@@ -92,6 +105,7 @@ db.py        sqlite connection handling and schema snapshot
 seed.py      demo data generator
 plans.py     EXPLAIN QUERY PLAN -> tree with weights
 advisor.py   sqlglot analysis -> CREATE INDEX suggestions
+schemadiff.py introspect two schemas, diff, generate UP/DOWN
 static/      the UI, no build step
 ```
 
@@ -99,8 +113,8 @@ static/      the UI, no build step
 
 - PostgreSQL. The plan parser is SQLite-only; `EXPLAIN (ANALYZE, BUFFERS,
   FORMAT JSON)` returns a different shape and needs its own renderer.
-- Schema diff / migration generation. It was in the original sketch and I did
-  not get to it.
 - Execution stats per plan node. SQLite does not provide them, which is why the
   bars are estimated.
 - Saved queries beyond the browser's localStorage history.
+- Automatic table rebuilds for column type changes. The diff detects them but
+  only prints instructions.
