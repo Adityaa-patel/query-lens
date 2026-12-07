@@ -47,6 +47,7 @@ seed.
 ## The three tabs
 
 **Results** runs the query (capped at 200 rows) and shows the wall-clock time.
+The `CSV` button downloads whatever the last run returned.
 
 **Plan** renders `EXPLAIN QUERY PLAN` as an indented tree with a weight bar per
 step. SQLite does not expose per-node timings, so the bar widths are a heuristic
