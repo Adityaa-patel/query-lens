@@ -140,10 +140,37 @@ function renderRecent() {
 
 /* ---------------------------------------------------------------- results */
 
+function csvCell(value) {
+  if (value === null || value === undefined) return "";
+  const text = String(value);
+  return /[",\n\r]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+}
+
+function exportCsv() {
+  if (!state.lastRun) {
+    toast("Run a query first", true);
+    return;
+  }
+  const { columns, rows } = state.lastRun;
+  const lines = [columns.map(csvCell).join(",")];
+  for (const row of rows) lines.push(row.map(csvCell).join(","));
+
+  const blob = new Blob([lines.join("\n") + "\n"], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `query-lens-${stamp}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+  toast(`Exported ${rows.length} rows`);
+}
+
 function renderResults(data) {
   const badge = $("#rows-badge");
   badge.textContent = data.row_count;
-
   if (!data.columns.length) {
     $("#panel-results").innerHTML = `<div class="empty-state">Query returned no columns.</div>`;
     return;
@@ -514,6 +541,7 @@ function bind() {
   });
 
   $("#run-btn").addEventListener("click", runQuery);
+  $("#csv-btn").addEventListener("click", exportCsv);
 
   $("#sql").addEventListener("keydown", (event) => {
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
