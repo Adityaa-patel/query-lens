@@ -1,4 +1,4 @@
-﻿"""Schema diff and migration generation.
+"""Schema diff and migration generation.
 
 A "schema" here is whatever sqlite can introspect: an in-memory database built
 from a DDL script, or the live demo database. Comparing the two produces a
@@ -16,6 +16,19 @@ import sqlite3
 import db
 
 USER_TABLE = re.compile(r"^sqlite_", re.IGNORECASE)
+BLOCKED_DDL = re.compile(
+    r"\b(attach|detach|pragma|vacuum|load_extension|reindex|analyze)\b",
+    re.IGNORECASE,
+)
+DDL_NOISE = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|--[^\n]*|/\*.*?\*/", re.DOTALL)
+
+
+def _safe_ddl(ddl: str) -> None:
+    """The schema is built in memory, but ATTACH/VACUUM can still touch disk."""
+    bare = DDL_NOISE.sub("", ddl)
+    match = BLOCKED_DDL.search(bare)
+    if match:
+        raise ValueError(f"'{match.group(1)}' is not allowed in a schema script")
 
 
 def _quote(identifier: str) -> str:
@@ -70,6 +83,7 @@ def _introspect(conn: sqlite3.Connection) -> dict[str, dict]:
 
 
 def introspect_sql(ddl: str) -> dict[str, dict]:
+    _safe_ddl(ddl)
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     try:
@@ -164,11 +178,11 @@ def diff(left: dict[str, dict], right: dict[str, dict]) -> dict:
             before = left_columns[column["name"]]
             differences = []
             if before["type"] != column["type"]:
-                differences.append(f"type {before['type'] or '?'} â†’ {column['type'] or '?'}")
+                differences.append(f"type {before['type'] or '?'} -> {column['type'] or '?'}")
             if before["notnull"] != column["notnull"]:
                 differences.append("nullability changed")
             if (before["default"] or "") != (column["default"] or ""):
-                differences.append(f"default {before['default']} â†’ {column['default']}")
+                differences.append(f"default {before['default']} -> {column['default']}")
             if bool(before["pk"]) != bool(column["pk"]):
                 differences.append("primary key changed")
             if differences:
@@ -178,6 +192,15 @@ def diff(left: dict[str, dict], right: dict[str, dict]) -> dict:
         right_indexes = _index_lookup(right_table)
         added_indexes = [index for signature, index in right_indexes.items() if signature not in left_indexes]
         removed_indexes = [index for signature, index in left_indexes.items() if signature not in right_indexes]
+
+        definition_changed = (left_table["sql"] or "").strip() != (right_table["sql"] or "").strip()
+        if definition_changed and not (
+            added_columns or removed_columns or changed_columns or added_indexes or removed_indexes
+        ):
+            warnings.append(
+                f"{name}: table definition changed (constraints, collation or options) but "
+                "columns and indexes look the same; review the CREATE TABLE by hand"
+            )
 
         if added_columns or removed_columns or changed_columns or added_indexes or removed_indexes:
             changes["tables"].append({
