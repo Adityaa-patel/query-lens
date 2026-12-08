@@ -34,6 +34,10 @@ python run.py
 
 Open http://127.0.0.1:8790.
 
+Queries are stopped after 5 seconds (`QL_QUERY_TIMEOUT`) and benchmark runs after
+20 seconds (`QL_BENCH_TIMEOUT`), so a runaway recursive CTE returns an error
+instead of pinning the server.
+
 The first start builds `demo.db` (about 200k rows) and takes a few seconds.
 Docker works too:
 
@@ -57,14 +61,16 @@ unindexed, which is what gives the planner something to complain about.
 `reset demo db` in the header drops the rows and regenerates them with the same
 seed.
 
-## The three tabs
+## The tabs
 
 **Results** runs the query (capped at 200 rows) and shows the wall-clock time.
-The `CSV` button downloads whatever the last run returned.
+The `CSV` button downloads whatever the last run returned, and double-clicking a
+cell copies it.
 
 **Plan** renders `EXPLAIN QUERY PLAN` as an indented tree with a weight bar per
 step. SQLite does not expose per-node timings, so the bar widths are a heuristic
-based on the plan shape; the millisecond number is real.
+based on the plan shape; the millisecond number is real. `copy plan` writes the
+tree as plain text.
 
 **Advisor** parses the query with sqlglot and proposes one composite index per
 table: equality columns first, then range, then sort/group columns. Primary key
@@ -80,7 +86,11 @@ indexes are dropped before their columns, and new tables are created before
 their indexes.
 
 SQLite cannot change a column type in place, so those differences show up as
-warnings asking for a table rebuild rather than a fake `ALTER`.
+warnings asking for a table rebuild rather than a fake `ALTER`. If a table
+definition changed in a way the diff cannot see (a `UNIQUE`, `CHECK`, FK or
+collation), it says so instead of claiming the schemas are identical. Schema
+scripts are executed in memory with `ATTACH`, `PRAGMA`, `VACUUM` and similar
+file-touching statements rejected.
 
 ## Measured examples
 
@@ -102,6 +112,7 @@ instead of hiding it. Treat the suggestions as a starting point, not an answer.
 | method | path | |
 | --- | --- | --- |
 | `POST` | `/api/run` | `{sql}` returns rows, timing, plan, suggestions |
+| `POST` | `/api/format` | pretty-print a query with sqlglot |
 | `POST` | `/api/benchmark` | `{sql, ddl}` runs the index-in-sandbox test |
 | `GET` | `/api/schema` | tables, columns, indexes, sqlite version |
 | `GET` | `/api/schema/ddl` | the live schema as a create script |

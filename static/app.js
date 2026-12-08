@@ -207,7 +207,6 @@ function renderPlan(plan) {
       : `<span class="pill bad">no index used</span>`,
     summary.has_temp_btree ? `<span class="pill bad">temp b-tree</span>` : "",
   ].join("");
-
   const rows = plan.flat.map((node) => `
     <div class="plan-row">
       <div class="plan-main" style="padding-left:${node.depth * 20}px">
@@ -223,7 +222,10 @@ function renderPlan(plan) {
 
   $("#panel-plan").innerHTML = `
     <div class="plan-wrap">
-      <div class="plan-summary">${pills}</div>
+      <div class="plan-summary">
+        ${pills}
+        <button class="ghost" data-copy-plan="1" style="margin-left:auto">copy plan</button>
+      </div>
       ${rows || `<div class="empty-state">The planner returned no steps.</div>`}
       <div class="note">
         SQLite does not report per-step timings, so the bars are a weight based on
@@ -234,6 +236,12 @@ function renderPlan(plan) {
 }
 
 /* ----------------------------------------------------------------- advice */
+
+function planAsText(plan) {
+  return plan.flat
+    .map((node) => "  ".repeat(node.depth) + node.detail + "  [" + node.share + "%]")
+    .join("\n");
+}
 
 function renderAdvice(suggestions) {
   const badge = $("#advice-badge");
@@ -472,6 +480,26 @@ function updateMeta(data) {
     <span>${data.row_count} row${data.row_count === 1 ? "" : "s"}${data.truncated ? "+" : ""}</span>`;
 }
 
+async function formatSql() {
+  const sql = $("#sql").value.trim();
+  if (!sql) {
+    toast("Nothing to format", true);
+    return;
+  }
+  const button = $("#format-btn");
+  button.disabled = true;
+  try {
+    const result = await api("/api/format", { method: "POST", body: JSON.stringify({ sql }) });
+    $("#sql").value = result.sql;
+    $("#sql").focus();
+    toast("Formatted");
+  } catch (error) {
+    toast(`Could not format: ${error.message}`, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function runQuery() {
   const sql = $("#sql").value.trim();
   if (!sql) {
@@ -499,8 +527,12 @@ async function runQuery() {
     if (data.warnings.length) toast(data.warnings[0], true);
   } catch (error) {
     $("#panel-results").innerHTML = `<div class="error">${esc(error.message)}</div>`;
+    $("#panel-plan").innerHTML = "";
+    $("#panel-advice").innerHTML = "";
+    $("#advice-badge").textContent = "0";
     $("#rows-badge").textContent = "0";
     $("#meta").innerHTML = "";
+    state.lastRun = null;
     switchTab("results");
   } finally {
     button.disabled = false;
@@ -541,7 +573,23 @@ function bind() {
   });
 
   $("#run-btn").addEventListener("click", runQuery);
+  $("#format-btn").addEventListener("click", formatSql);
   $("#csv-btn").addEventListener("click", exportCsv);
+
+  $("#panel-plan").addEventListener("click", (event) => {
+    if (!event.target.closest("[data-copy-plan]") || !state.lastRun) return;
+    navigator.clipboard.writeText(planAsText(state.lastRun.plan))
+      .then(() => toast("Plan copied"))
+      .catch(() => toast("Clipboard unavailable", true));
+  });
+
+  $("#panel-results").addEventListener("dblclick", (event) => {
+    const cell = event.target.closest("td");
+    if (!cell) return;
+    navigator.clipboard.writeText(cell.textContent)
+      .then(() => toast("Cell copied"))
+      .catch(() => toast("Clipboard unavailable", true));
+  });
 
   $("#sql").addEventListener("keydown", (event) => {
     if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
