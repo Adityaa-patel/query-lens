@@ -45,6 +45,9 @@ Docker works too:
 docker compose up --build
 ```
 
+Compose publishes on localhost only; there is no auth, so widen the binding
+deliberately if you need LAN access.
+
 ## The demo database
 
 | table | rows | notes |
