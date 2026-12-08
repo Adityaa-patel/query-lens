@@ -10,18 +10,8 @@ The fourth tab diffs two schemas and writes an ordered UP/DOWN migration script.
 It comes with a demo database so there is something slow to look at on the first
 launch.
 
-```mermaid
-flowchart LR
-    ui["browser workbench"] --> api["FastAPI"]
-    api --> run["/api/run<br/>execute + time"]
-    api --> bench["/api/benchmark<br/>index in a rolled-back txn"]
-    api --> diff["/api/schema/diff"]
-    run --> planner["plans.py<br/>EXPLAIN QUERY PLAN tree"]
-    run --> advisor["advisor.py<br/>sqlglot suggestions"]
-    run --> db[("demo.db<br/>~200k rows")]
-    bench --> db
-    diff --> db
-```
+Everything runs against one SQLite file, including the rolled-back index test
+and the in-memory schema comparison.
 
 ## Run it
 
@@ -135,6 +125,26 @@ plans.py     EXPLAIN QUERY PLAN -> tree with weights
 advisor.py   sqlglot analysis -> CREATE INDEX suggestions
 schemadiff.py introspect two schemas, diff, generate UP/DOWN
 static/      the UI, no build step
+```
+
+## Security
+
+There is no login. It binds localhost by default and compose publishes on
+localhost only. If you expose it, put it behind a reverse proxy with TLS and
+auth.
+
+User SQL runs on a read-only connection with a keyword check, `PRAGMA
+query_only`, and an authorizer that allows reads only. Queries stop after 5
+seconds (`QL_QUERY_TIMEOUT`) and benchmarks after 20 (`QL_BENCH_TIMEOUT`).
+Schema scripts reject `ATTACH`, `PRAGMA`, `VACUUM`, and similar statements, and
+run with a DDL-only authorizer. Benchmark and reset share a lock so two writers
+cannot hit the same SQLite file at once.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q
 ```
 
 ## Not built yet
