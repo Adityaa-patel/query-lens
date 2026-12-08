@@ -67,7 +67,7 @@ class Connection(sqlite3.Connection):
             self.close()
 
 
-def connect(*, readonly: bool = False, autocommit: bool = False) -> sqlite3.Connection:
+def connect(*, readonly: bool = False, autocommit: bool = False, guard: bool = False) -> sqlite3.Connection:
     conn = sqlite3.connect(
         DB_PATH,
         timeout=10,
@@ -77,7 +77,24 @@ def connect(*, readonly: bool = False, autocommit: bool = False) -> sqlite3.Conn
     conn.row_factory = sqlite3.Row
     if readonly:
         conn.execute("PRAGMA query_only=1")
+        if guard:
+            conn.set_authorizer(_readonly_authorizer)
     return conn
+
+
+_ALLOWED_ACTIONS = {
+    sqlite3.SQLITE_SELECT,
+    sqlite3.SQLITE_READ,
+    sqlite3.SQLITE_FUNCTION,
+}
+if hasattr(sqlite3, "SQLITE_RECURSIVE"):
+    _ALLOWED_ACTIONS.add(sqlite3.SQLITE_RECURSIVE)  # type: ignore[attr-defined]
+
+
+def _readonly_authorizer(action, arg1, arg2, dbname, trigger):  # type: ignore[no-untyped-def]
+    """Second line of defence for user SQL: even if validation misses something,
+    this connection cannot attach databases, write, or run pragmas."""
+    return sqlite3.SQLITE_OK if action in _ALLOWED_ACTIONS else sqlite3.SQLITE_DENY
 
 
 def init() -> None:

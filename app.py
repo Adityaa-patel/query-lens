@@ -12,6 +12,7 @@ import base64
 import os
 import re
 import sqlite3
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -48,6 +49,9 @@ ALLOWED_DDL = re.compile(
     re.IGNORECASE,
 )
 
+# Benchmarks and reseeds both write to the same SQLite file. Only one at a time.
+_HEAVY_LOCK = threading.Lock()
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -57,6 +61,20 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="query-lens", version="0.1.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def security_headers(request, call_next):  # type: ignore[no-untyped-def]
+    response = await call_next(request)
+    response.headers.setdefault("x-content-type-options", "nosniff")
+    response.headers.setdefault("x-frame-options", "DENY")
+    response.headers.setdefault("referrer-policy", "no-referrer")
+    response.headers.setdefault(
+        "content-security-policy",
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self'; connect-src 'self'; frame-ancestors 'none'",
+    )
+    return response
 
 
 def _strip_noise(sql: str) -> str:
@@ -90,6 +108,11 @@ def _arm_timeout(conn: sqlite3.Connection, seconds: float) -> None:
     conn.set_progress_handler(handler, 10_000)
 
 
+def _sqlite_message(exc: sqlite3.Error) -> str:
+    text = str(exc)
+    return "query exceeded the time limit" if "interrupted" in text.lower() else text
+
+
 def jsonable(value: Any) -> Any:
     if isinstance(value, bytes):
         return "base64:" + base64.b64encode(value).decode("ascii")
@@ -97,27 +120,26 @@ def jsonable(value: Any) -> Any:
 
 
 class RunIn(BaseModel):
-    sql: str
+    sql: str = Field(min_length=1, max_length=20_000)
     limit: int = Field(default=200, ge=1, le=1000)
 
 
-@app.post("/api/run")
-async def api_run(payload: RunIn) -> dict[str, Any]:
+def _execute_run(payload: RunIn) -> dict[str, Any]:
     statement = normalize(payload.sql)
 
-    with db.connect(readonly=True) as conn:
+    with db.connect(readonly=True, guard=True) as conn:
         _arm_timeout(conn, QUERY_TIMEOUT)
         try:
             plan = plans.build_plan(conn, statement)
         except sqlite3.Error as exc:
-            raise HTTPException(400, f"could not explain: {exc}") from exc
+            raise HTTPException(400, f"could not explain: {_sqlite_message(exc)}") from exc
 
         started = time.perf_counter()
         try:
             cursor = conn.execute(statement)
             rows = cursor.fetchmany(payload.limit + 1)
         except sqlite3.Error as exc:
-            raise HTTPException(400, str(exc)) from exc
+            raise HTTPException(400, _sqlite_message(exc)) from exc
         duration = (time.perf_counter() - started) * 1000
         columns = [description[0] for description in cursor.description or []]
 
@@ -143,18 +165,23 @@ async def api_run(payload: RunIn) -> dict[str, Any]:
     }
 
 
+@app.post("/api/run")
+async def api_run(payload: RunIn) -> dict[str, Any]:
+    return await asyncio.to_thread(_execute_run, payload)
+
+
 class BenchIn(BaseModel):
-    sql: str
-    ddl: str
+    sql: str = Field(min_length=1, max_length=20_000)
+    ddl: str = Field(min_length=1, max_length=500)
 
 
 class DiffIn(BaseModel):
-    left_sql: str = ""
-    right_sql: str = ""
+    left_sql: str = Field(default="", max_length=200_000)
+    right_sql: str = Field(default="", max_length=200_000)
 
 
 class FormatIn(BaseModel):
-    sql: str
+    sql: str = Field(min_length=1, max_length=20_000)
 
 
 def _time_runs(conn: sqlite3.Connection, statement: str, runs: int = 3) -> float:
@@ -168,14 +195,13 @@ def _time_runs(conn: sqlite3.Connection, statement: str, runs: int = 3) -> float
     return samples[len(samples) // 2]
 
 
-@app.post("/api/benchmark")
-async def api_benchmark(payload: BenchIn) -> dict[str, Any]:
+def _execute_benchmark(payload: BenchIn) -> dict[str, Any]:
     statement = normalize(payload.sql)
     ddl = payload.ddl.strip().rstrip(";").strip()
     if not ALLOWED_DDL.match(ddl):
         raise HTTPException(400, "only CREATE INDEX statements on demo tables are allowed")
 
-    with db.connect(readonly=True) as conn:
+    with db.connect(readonly=True, guard=True) as conn:
         _arm_timeout(conn, BENCH_TIMEOUT)
         before_ms = _time_runs(conn, statement)
         before_plan = plans.build_plan(conn, statement)
@@ -189,7 +215,7 @@ async def api_benchmark(payload: BenchIn) -> dict[str, Any]:
         after_ms = _time_runs(conn, statement)
         after_plan = plans.build_plan(conn, statement)
     except sqlite3.Error as exc:
-        raise HTTPException(400, f"index test failed: {exc}") from exc
+        raise HTTPException(400, f"index test failed: {_sqlite_message(exc)}") from exc
     finally:
         try:
             conn.execute("ROLLBACK")
@@ -207,15 +233,29 @@ async def api_benchmark(payload: BenchIn) -> dict[str, Any]:
     }
 
 
-@app.post("/api/format")
-async def api_format(payload: FormatIn) -> dict[str, Any]:
+@app.post("/api/benchmark")
+async def api_benchmark(payload: BenchIn) -> dict[str, Any]:
+    if not _HEAVY_LOCK.acquire(blocking=False):
+        raise HTTPException(429, "another benchmark or reset is running")
     try:
-        statements = sqlglot.transpile(payload.sql, read="sqlite", write="sqlite", pretty=True)
+        return await asyncio.to_thread(_execute_benchmark, payload)
+    finally:
+        _HEAVY_LOCK.release()
+
+
+def _format_sql(sql: str) -> dict[str, Any]:
+    try:
+        statements = sqlglot.transpile(sql, read="sqlite", write="sqlite", pretty=True)
     except sqlglot.errors.SqlglotError as exc:
         raise HTTPException(400, f"could not format: {exc}") from exc
     if not statements:
         raise HTTPException(400, "nothing to format")
     return {"sql": statements[0]}
+
+
+@app.post("/api/format")
+async def api_format(payload: FormatIn) -> dict[str, Any]:
+    return await asyncio.to_thread(_format_sql, payload.sql)
 
 
 @app.get("/api/schema")
@@ -246,13 +286,22 @@ async def api_schema_diff(payload: DiffIn) -> dict[str, Any]:
 
 @app.post("/api/reset")
 async def api_reset() -> dict[str, Any]:
-    counts = await asyncio.to_thread(seed.reset)
-    return {"ok": True, "counts": counts}
+    if not _HEAVY_LOCK.acquire(blocking=False):
+        raise HTTPException(429, "another benchmark or reset is running")
+    try:
+        counts = await asyncio.to_thread(seed.reset)
+        return {"ok": True, "counts": counts}
+    finally:
+        _HEAVY_LOCK.release()
 
 
 @app.get("/api/health")
 async def api_health() -> dict[str, Any]:
-    return {"ok": True, "seeded": db.is_seeded()}
+    try:
+        seeded = db.is_seeded()
+    except sqlite3.Error:
+        seeded = False
+    return {"ok": True, "seeded": seeded}
 
 
 app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")

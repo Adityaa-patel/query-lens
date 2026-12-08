@@ -31,6 +31,37 @@ def _safe_ddl(ddl: str) -> None:
         raise ValueError(f"'{match.group(1)}' is not allowed in a schema script")
 
 
+_DDL_ACTIONS = {
+    sqlite3.SQLITE_SELECT,
+    sqlite3.SQLITE_READ,
+    sqlite3.SQLITE_FUNCTION,
+    sqlite3.SQLITE_CREATE_TABLE,
+    sqlite3.SQLITE_CREATE_INDEX,
+    sqlite3.SQLITE_CREATE_VIEW,
+    sqlite3.SQLITE_CREATE_TRIGGER,
+    sqlite3.SQLITE_CREATE_TEMP_TABLE,
+    sqlite3.SQLITE_CREATE_TEMP_INDEX,
+    sqlite3.SQLITE_CREATE_TEMP_VIEW,
+    sqlite3.SQLITE_CREATE_TEMP_TRIGGER,
+    sqlite3.SQLITE_DROP_TABLE,
+    sqlite3.SQLITE_DROP_INDEX,
+    sqlite3.SQLITE_DROP_VIEW,
+    sqlite3.SQLITE_DROP_TRIGGER,
+    sqlite3.SQLITE_ALTER_TABLE,
+    sqlite3.SQLITE_INSERT,
+    sqlite3.SQLITE_UPDATE,
+    sqlite3.SQLITE_DELETE,
+    sqlite3.SQLITE_TRANSACTION,
+    sqlite3.SQLITE_SAVEPOINT,
+}
+if hasattr(sqlite3, "SQLITE_RECURSIVE"):
+    _DDL_ACTIONS.add(sqlite3.SQLITE_RECURSIVE)  # type: ignore[attr-defined]
+
+
+def _ddl_authorizer(action, arg1, arg2, dbname, trigger):  # type: ignore[no-untyped-def]
+    return sqlite3.SQLITE_OK if action in _DDL_ACTIONS else sqlite3.SQLITE_DENY
+
+
 def _quote(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
 
@@ -86,8 +117,10 @@ def introspect_sql(ddl: str) -> dict[str, dict]:
     _safe_ddl(ddl)
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
+    conn.set_authorizer(_ddl_authorizer)
     try:
         conn.executescript(ddl)
+        conn.set_authorizer(None)
         return _introspect(conn)
     finally:
         conn.close()
