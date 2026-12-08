@@ -45,12 +45,16 @@ def _predicate_columns(condition) -> list[tuple[exp.Column, str]]:
     for node in condition.find_all(*COMPARISONS):
         if isinstance(node, exp.Between):
             column = node.this
-            category = "range"
-        else:
-            column = node.this if isinstance(node.this, exp.Column) else node.expression
-            category = "range" if isinstance(node, RANGE_TYPES) else "eq"
-        if isinstance(column, exp.Column):
-            found.append((column, category))
+            if isinstance(column, exp.Column):
+                found.append((column, "range"))
+            continue
+
+        category = "range" if isinstance(node, RANGE_TYPES) else "eq"
+        # Both sides can be columns in a join (`a.x = b.y`); both deserve
+        # consideration, not just the left one.
+        for side in (node.this, node.expression):
+            if isinstance(side, exp.Column):
+                found.append((side, category))
     return found
 
 
@@ -105,13 +109,17 @@ def _collect(tree) -> tuple[dict[str, dict[str, list[str]]], dict[str, str]]:
     return columns, aliases
 
 
+def _quote(identifier: str) -> str:
+    return '"' + identifier.replace('"', '""') + '"'
+
+
 def existing_indexes(conn: sqlite3.Connection) -> dict[str, list[list[str]]]:
     result: dict[str, list[list[str]]] = {}
     for table in db.TABLES:
         indexes = []
-        for row in conn.execute(f"PRAGMA index_list({table})"):
+        for row in conn.execute(f"PRAGMA index_list({_quote(table)})"):
             columns = [
-                info["name"] for info in conn.execute(f"PRAGMA index_info('{row['name']}')")
+                info["name"] for info in conn.execute(f"PRAGMA index_info({_quote(row['name'])})")
             ]
             indexes.append([name for name in columns if name])
         result[table] = indexes
@@ -123,7 +131,7 @@ def primary_keys(conn: sqlite3.Connection) -> dict[str, set[str]]:
     result: dict[str, set[str]] = {}
     for table in db.TABLES:
         result[table] = {
-            row["name"] for row in conn.execute(f"PRAGMA table_info({table})") if row["pk"]
+            row["name"] for row in conn.execute(f"PRAGMA table_info({_quote(table)})") if row["pk"]
         }
     return result
 
@@ -136,7 +144,7 @@ def _name_for(table: str, columns: list[str]) -> str:
 def suggest(sql: str, plan: dict | None = None) -> list[dict]:
     try:
         tree = sqlglot.parse_one(sql, read="sqlite")
-    except sqlglot.errors.ParseError as exc:
+    except sqlglot.errors.SqlglotError as exc:
         raise ValueError(f"could not parse sql: {exc}") from exc
 
     columns, aliases = _collect(tree)
