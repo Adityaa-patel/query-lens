@@ -10,6 +10,19 @@ The fourth tab diffs two schemas and writes an ordered UP/DOWN migration script.
 It comes with a demo database so there is something slow to look at on the first
 launch.
 
+```mermaid
+flowchart LR
+    ui["browser workbench"] --> api["FastAPI"]
+    api --> run["/api/run<br/>execute + time"]
+    api --> bench["/api/benchmark<br/>index in a rolled-back txn"]
+    api --> diff["/api/schema/diff"]
+    run --> planner["plans.py<br/>EXPLAIN QUERY PLAN tree"]
+    run --> advisor["advisor.py<br/>sqlglot suggestions"]
+    run --> db[("demo.db<br/>~200k rows")]
+    bench --> db
+    diff --> db
+```
+
 ## Run it
 
 ```bash
