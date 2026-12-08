@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
 import re
 import sqlite3
 import time
@@ -16,6 +17,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import sqlglot
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -34,6 +36,11 @@ WRITE_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 LITERALS = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"")
+COMMENTS = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
+
+QUERY_TIMEOUT = float(os.environ.get("QL_QUERY_TIMEOUT", "5"))
+BENCH_TIMEOUT = float(os.environ.get("QL_BENCH_TIMEOUT", "20"))
+
 ALLOWED_DDL = re.compile(
     r"^CREATE\s+INDEX\s+[A-Za-z_][A-Za-z0-9_]*\s+ON\s+"
     r"(users|products|orders|order_items|events)\s*"
@@ -52,20 +59,35 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="query-lens", version="0.1.0", lifespan=lifespan)
 
 
+def _strip_noise(sql: str) -> str:
+    """Remove literals and comments before keyword / separator checks."""
+    return LITERALS.sub("", COMMENTS.sub("", sql))
+
+
 def normalize(sql: str) -> str:
     statement = sql.strip().rstrip(";").strip()
     statement = re.sub(r"^explain\s+query\s+plan\s+", "", statement, flags=re.IGNORECASE)
     if not statement:
         raise HTTPException(400, "query is empty")
-    if ";" in statement:
+
+    bare = _strip_noise(statement).strip()
+    if ";" in bare:
         raise HTTPException(400, "run one statement at a time")
-    if not re.match(r"^(select|with)\b", statement, re.IGNORECASE):
+    if not re.match(r"^(select|with)\b", bare, re.IGNORECASE):
         raise HTTPException(400, "only SELECT / WITH queries are allowed")
-    without_literals = LITERALS.sub("", statement)
-    match = WRITE_KEYWORDS.search(without_literals)
+    match = WRITE_KEYWORDS.search(bare)
     if match:
         raise HTTPException(400, f"'{match.group(1)}' is not allowed here")
     return statement
+
+
+def _arm_timeout(conn: sqlite3.Connection, seconds: float) -> None:
+    deadline = time.perf_counter() + seconds
+
+    def handler() -> int:
+        return 1 if time.perf_counter() > deadline else 0
+
+    conn.set_progress_handler(handler, 10_000)
 
 
 def jsonable(value: Any) -> Any:
@@ -84,6 +106,7 @@ async def api_run(payload: RunIn) -> dict[str, Any]:
     statement = normalize(payload.sql)
 
     with db.connect(readonly=True) as conn:
+        _arm_timeout(conn, QUERY_TIMEOUT)
         try:
             plan = plans.build_plan(conn, statement)
         except sqlite3.Error as exc:
@@ -130,6 +153,10 @@ class DiffIn(BaseModel):
     right_sql: str = ""
 
 
+class FormatIn(BaseModel):
+    sql: str
+
+
 def _time_runs(conn: sqlite3.Connection, statement: str, runs: int = 3) -> float:
     conn.execute(statement).fetchmany(1000)  # warm the page cache
     samples = []
@@ -149,11 +176,13 @@ async def api_benchmark(payload: BenchIn) -> dict[str, Any]:
         raise HTTPException(400, "only CREATE INDEX statements on demo tables are allowed")
 
     with db.connect(readonly=True) as conn:
+        _arm_timeout(conn, BENCH_TIMEOUT)
         before_ms = _time_runs(conn, statement)
         before_plan = plans.build_plan(conn, statement)
 
     # DDL inside an explicit transaction, then rolled back, so nothing persists.
     conn = db.connect(autocommit=True)
+    _arm_timeout(conn, BENCH_TIMEOUT)
     try:
         conn.execute("BEGIN")
         conn.execute(ddl)
@@ -178,6 +207,17 @@ async def api_benchmark(payload: BenchIn) -> dict[str, Any]:
     }
 
 
+@app.post("/api/format")
+async def api_format(payload: FormatIn) -> dict[str, Any]:
+    try:
+        statements = sqlglot.transpile(payload.sql, read="sqlite", write="sqlite", pretty=True)
+    except sqlglot.errors.SqlglotError as exc:
+        raise HTTPException(400, f"could not format: {exc}") from exc
+    if not statements:
+        raise HTTPException(400, "nothing to format")
+    return {"sql": statements[0]}
+
+
 @app.get("/api/schema")
 async def api_schema() -> dict[str, Any]:
     tables = await asyncio.to_thread(db.schema_snapshot)
@@ -200,7 +240,7 @@ async def api_schema_ddl() -> dict[str, Any]:
 async def api_schema_diff(payload: DiffIn) -> dict[str, Any]:
     try:
         return await asyncio.to_thread(schemadiff.compare, payload.left_sql, payload.right_sql)
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, ValueError) as exc:
         raise HTTPException(400, f"could not read that schema: {exc}") from exc
 
 

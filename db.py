@@ -94,12 +94,21 @@ def is_seeded() -> bool:
         with connect(readonly=True) as conn:
             row = conn.execute("SELECT COUNT(*) AS n FROM orders").fetchone()
             return row["n"] > 0
-    except sqlite3.Error:
-        return False
+    except sqlite3.OperationalError as exc:
+        message = str(exc).lower()
+        if "no such table" in message:
+            return False
+        # A locked or corrupt file is not "empty"; let startup fail loudly
+        # instead of deleting whatever is there.
+        raise
+
+
+def _quote(identifier: str) -> str:
+    return '"' + identifier.replace('"', '""') + '"'
 
 
 def row_count(conn: sqlite3.Connection, table: str) -> int:
-    return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    return conn.execute(f"SELECT COUNT(*) FROM {_quote(table)}").fetchone()[0]
 
 
 def schema_snapshot() -> list[dict]:
@@ -109,12 +118,12 @@ def schema_snapshot() -> list[dict]:
         for table in TABLES:
             columns = [
                 {"name": row["name"], "type": row["type"], "pk": bool(row["pk"])}
-                for row in conn.execute(f"PRAGMA table_info({table})")
+                for row in conn.execute(f"PRAGMA table_info({_quote(table)})")
             ]
             indexes = []
-            for index in conn.execute(f"PRAGMA index_list({table})"):
+            for index in conn.execute(f"PRAGMA index_list({_quote(table)})"):
                 columns_in_index = [
-                    info["name"] for info in conn.execute(f"PRAGMA index_info('{index['name']}')")
+                    info["name"] for info in conn.execute(f"PRAGMA index_info({_quote(index['name'])})")
                 ]
                 indexes.append({"name": index["name"], "columns": columns_in_index})
             tables.append({
