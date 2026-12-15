@@ -7,17 +7,14 @@ again, so the before/after numbers are measured rather than guessed.
 
 The fourth tab diffs two schemas and writes an ordered UP/DOWN migration script.
 
-It comes with a demo database so there is something slow to look at on the first
-launch.
-
-Everything runs against one SQLite file, including the rolled-back index test
-and the in-memory schema comparison.
+Ships with a seeded 200k-row demo database.
 
 ## Run it
 
 ```bash
 python -m venv .venv
-.venv\Scripts\activate           # windows: .venv\Scripts\activate
+.venv\Scripts\activate        # windows
+source .venv/bin/activate     # linux/macos
 pip install -r requirements.txt
 python run.py
 ```
@@ -34,9 +31,6 @@ Docker works too:
 ```bash
 docker compose up --build
 ```
-
-Compose publishes on localhost only; there is no auth, so widen the binding
-deliberately if you need LAN access.
 
 ## The demo database
 
