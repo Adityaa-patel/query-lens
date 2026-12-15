@@ -41,25 +41,48 @@ def _table_aliases(tree) -> dict[str, str]:
 
 
 def _predicate_columns(condition) -> list[tuple[exp.Column, str]]:
-    found: list[tuple[exp.Column, str]] = []
-    for node in condition.find_all(*COMPARISONS):
-        if isinstance(node, exp.Between):
-            column = node.this
-            if isinstance(column, exp.Column):
-                found.append((column, "range"))
-            continue
+    """Columns from top-level AND conjuncts only.
 
-        category = "range" if isinstance(node, RANGE_TYPES) else "eq"
-        # Both sides can be columns in a join (`a.x = b.y`); both deserve
-        # consideration, not just the left one.
-        for side in (node.this, node.expression):
-            if isinstance(side, exp.Column):
-                found.append((side, category))
+    Predicates under OR/NOT/subqueries cannot drive a composite index the
+    way a plain conjunction can (`status='paid' OR user_id=1` does not make
+    (status, user_id) useful), so the walk stops at those nodes instead of
+    collecting everything find_all can see.
+    """
+    found: list[tuple[exp.Column, str]] = []
+    stack = [condition]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, exp.Paren):
+            stack.append(node.this)
+        elif isinstance(node, exp.And):
+            stack.append(node.this)
+            stack.append(node.expression)
+        elif isinstance(node, exp.Between):
+            if isinstance(node.this, exp.Column):
+                found.append((node.this, "range"))
+        elif isinstance(node, COMPARISONS):
+            category = "range" if isinstance(node, RANGE_TYPES) else "eq"
+            # Both sides can be columns in a join (`a.x = b.y`); both deserve
+            # consideration, not just the left one.
+            for side in (node.this, node.expression):
+                if isinstance(side, exp.Column):
+                    found.append((side, category))
+        # Anything else (OR, NOT, functions, subqueries): stop descending.
     return found
+
+
+def _select_aliases(tree) -> set[str]:
+    aliases: set[str] = set()
+    for projection in tree.expressions or []:
+        alias = projection.args.get("alias")
+        if alias:
+            aliases.add((alias.name if hasattr(alias, "name") else str(alias)).lower())
+    return aliases
 
 
 def _collect(tree) -> tuple[dict[str, dict[str, list[str]]], dict[str, str]]:
     aliases = _table_aliases(tree)
+    select_aliases = _select_aliases(tree)
     columns: dict[str, dict[str, list[str]]] = {}
 
     def bucket(table: str) -> dict[str, list[str]]:
@@ -67,6 +90,10 @@ def _collect(tree) -> tuple[dict[str, dict[str, list[str]]], dict[str, str]]:
 
     def add(column: exp.Column, category: str) -> None:
         if not column.name or not IDENTIFIER.match(column.name):
+            return
+        if category in ("order", "group") and not column.table and column.name.lower() in select_aliases:
+            # ORDER BY revenue refers to the SELECT alias, not a column;
+            # sqlite cannot index it.
             return
         if column.table:
             table = aliases.get(column.table.lower())
@@ -161,27 +188,44 @@ def suggest(sql: str, plan: dict | None = None) -> list[dict]:
     with db.connect(readonly=True) as conn:
         indexes = existing_indexes(conn)
         pks = primary_keys(conn)
+        table_columns: dict[str, dict[str, str]] = {}
+        for known_table in db.TABLES:
+            table_columns[known_table] = {
+                row["name"].lower(): row["name"]
+                for row in conn.execute(f"PRAGMA table_info({_quote(known_table)})")
+            }
 
     suggestions: list[dict] = []
     for table, groups in columns.items():
         ordered: list[str] = []
-        for key in ("eq", "range", "order", "group"):
+        # Equality first, then sort/group (so the index can also satisfy
+        # ORDER BY), then the range column last.
+        for key in ("eq", "order", "group", "range"):
             for column in groups[key]:
-                if column not in ordered:
+                if column.lower() not in {existing.lower() for existing in ordered}:
                     ordered.append(column)
         if not ordered:
             continue
         # An index whose first column is the rowid alias is redundant.
-        ordered = [column for column in ordered if column not in pks.get(table, set())]
+        pk_lower = {name.lower() for name in pks.get(table, set())}
+        ordered = [column for column in ordered if column.lower() not in pk_lower]
+        # Drop anything that is not a real column of this table (aliases,
+        # expressions), and use the table's own casing for the DDL.
+        valid = table_columns.get(table, {})
+        ordered = [valid[column.lower()] for column in ordered if column.lower() in valid]
         if not ordered:
             continue
         ordered = ordered[:MAX_COLUMNS]
 
+        # Covered only when an existing index starts with the whole
+        # suggestion. An existing index that is merely a prefix of the
+        # suggestion (idx(status) for a (status, created_at) suggestion)
+        # does not cover it.
+        ordered_lower = [column.lower() for column in ordered]
         already_covered = False
         for existing in indexes.get(table, []):
-            if not existing:
-                continue
-            if existing[: len(ordered)] == ordered or ordered[: len(existing)] == existing:
+            existing_lower = [name.lower() for name in existing if name]
+            if existing_lower[: len(ordered_lower)] == ordered_lower:
                 already_covered = True
                 break
         if already_covered:
@@ -189,11 +233,11 @@ def suggest(sql: str, plan: dict | None = None) -> list[dict]:
 
         ddl = f"CREATE INDEX {_name_for(table, ordered)} ON {table} ({', '.join(ordered)});"
 
-        chosen = set(ordered)
-        eq = [column for column in groups["eq"] if column in chosen]
-        ranges = [column for column in groups["range"] if column in chosen]
-        sorts = [column for column in groups["order"] if column in chosen]
-        groups_used = [column for column in groups["group"] if column in chosen]
+        chosen_lower = {column.lower() for column in ordered}
+        eq = [column for column in groups["eq"] if column.lower() in chosen_lower]
+        ranges = [column for column in groups["range"] if column.lower() in chosen_lower]
+        sorts = [column for column in groups["order"] if column.lower() in chosen_lower]
+        groups_used = [column for column in groups["group"] if column.lower() in chosen_lower]
 
         parts = []
         if eq:

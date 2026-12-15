@@ -22,6 +22,7 @@ import sqlglot
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import advisor
 import db
@@ -33,11 +34,9 @@ BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 
 WRITE_KEYWORDS = re.compile(
-    r"\b(insert|update|delete|drop|alter|create|attach|detach|pragma|vacuum|truncate|reindex)\b",
+    r"\b(insert|update|delete|drop|alter|create|attach|detach|pragma|vacuum|truncate|reindex|replace)\b",
     re.IGNORECASE,
 )
-LITERALS = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"")
-COMMENTS = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
 
 QUERY_TIMEOUT = float(os.environ.get("QL_QUERY_TIMEOUT", "5"))
 BENCH_TIMEOUT = float(os.environ.get("QL_BENCH_TIMEOUT", "20"))
@@ -62,6 +61,12 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="query-lens", version="0.1.0", lifespan=lifespan)
 
+# Localhost by default (DNS-rebinding defence). Extend with
+# QL_ALLOWED_HOSTS=host1,host2 when serving somewhere deliberate.
+_allowed_hosts = ["127.0.0.1", "localhost", "testserver"]
+_allowed_hosts += [h.strip() for h in os.environ.get("QL_ALLOWED_HOSTS", "").split(",") if h.strip()]
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=_allowed_hosts)
+
 
 @app.middleware("http")
 async def security_headers(request, call_next):  # type: ignore[no-untyped-def]
@@ -79,7 +84,7 @@ async def security_headers(request, call_next):  # type: ignore[no-untyped-def]
 
 def _strip_noise(sql: str) -> str:
     """Remove literals and comments before keyword / separator checks."""
-    return LITERALS.sub("", COMMENTS.sub("", sql))
+    return db.strip_sql_noise(sql)
 
 
 def normalize(sql: str) -> str:
@@ -203,8 +208,11 @@ def _execute_benchmark(payload: BenchIn) -> dict[str, Any]:
 
     with db.connect(readonly=True, guard=True) as conn:
         _arm_timeout(conn, BENCH_TIMEOUT)
-        before_ms = _time_runs(conn, statement)
-        before_plan = plans.build_plan(conn, statement)
+        try:
+            before_ms = _time_runs(conn, statement)
+            before_plan = plans.build_plan(conn, statement)
+        except sqlite3.Error as exc:
+            raise HTTPException(400, f"could not run query: {_sqlite_message(exc)}") from exc
 
     # DDL inside an explicit transaction, then rolled back, so nothing persists.
     conn = db.connect(autocommit=True)
@@ -233,14 +241,28 @@ def _execute_benchmark(payload: BenchIn) -> dict[str, Any]:
     }
 
 
-@app.post("/api/benchmark")
-async def api_benchmark(payload: BenchIn) -> dict[str, Any]:
+async def _run_heavy(func) -> Any:  # type: ignore[no-untyped-def]
+    """Run `func` in a thread under _HEAVY_LOCK.
+
+    The lock is held until the worker actually finishes: if the HTTP
+    request is cancelled mid-run, the thread keeps going, so releasing
+    early would let a second writer hit the same SQLite file.
+    """
     if not _HEAVY_LOCK.acquire(blocking=False):
         raise HTTPException(429, "another benchmark or reset is running")
+    task = asyncio.ensure_future(asyncio.to_thread(func))
     try:
-        return await asyncio.to_thread(_execute_benchmark, payload)
+        return await asyncio.shield(task)
     finally:
-        _HEAVY_LOCK.release()
+        if task.done():
+            _HEAVY_LOCK.release()
+        else:
+            task.add_done_callback(lambda _done: _HEAVY_LOCK.release())
+
+
+@app.post("/api/benchmark")
+async def api_benchmark(payload: BenchIn) -> dict[str, Any]:
+    return await _run_heavy(lambda: _execute_benchmark(payload))
 
 
 def _format_sql(sql: str) -> dict[str, Any]:
@@ -250,7 +272,9 @@ def _format_sql(sql: str) -> dict[str, Any]:
         raise HTTPException(400, f"could not format: {exc}") from exc
     if not statements:
         raise HTTPException(400, "nothing to format")
-    return {"sql": statements[0]}
+    if len(statements) == 1:
+        return {"sql": statements[0]}
+    return {"sql": ";\n\n".join(statement.rstrip().rstrip(";") for statement in statements) + ";"}
 
 
 @app.post("/api/format")
@@ -286,13 +310,8 @@ async def api_schema_diff(payload: DiffIn) -> dict[str, Any]:
 
 @app.post("/api/reset")
 async def api_reset() -> dict[str, Any]:
-    if not _HEAVY_LOCK.acquire(blocking=False):
-        raise HTTPException(429, "another benchmark or reset is running")
-    try:
-        counts = await asyncio.to_thread(seed.reset)
-        return {"ok": True, "counts": counts}
-    finally:
-        _HEAVY_LOCK.release()
+    counts = await _run_heavy(seed.reset)
+    return {"ok": True, "counts": counts}
 
 
 @app.get("/api/health")

@@ -142,7 +142,10 @@ function renderRecent() {
 
 function csvCell(value) {
   if (value === null || value === undefined) return "";
-  const text = String(value);
+  let text = String(value);
+  // A cell starting with =, +, -, @ or | becomes a live formula when the
+  // file is opened in a spreadsheet. Prefix it so it stays text.
+  if (/^\s*[=+\-@|\t\r]/.test(text)) text = "'" + text;
   return /[",\n\r]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
 }
 

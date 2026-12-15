@@ -27,6 +27,11 @@ def classify(detail: str) -> tuple[str, list[str]]:
     lowered = detail.lower()
     warnings: list[str] = []
 
+    if "constant row" in lowered:
+        # `SCAN CONSTANT ROW` is sqlite fabricating one row (SELECT 1),
+        # not a table scan.
+        return "step", warnings
+
     if lowered.startswith("scan"):
         if "using index" in lowered or "using covering index" in lowered:
             return "scan_index", warnings

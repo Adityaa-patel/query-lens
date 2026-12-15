@@ -6,12 +6,17 @@ list of changes plus an ordered UP/DOWN script.
 
 SQLite cannot change a column type in place, so those changes are reported as
 warnings with a rebuild note instead of pretending an ALTER would work.
+
+Names are matched case-insensitively throughout: sqlite identifiers are
+case-insensitive, so `Users` -> `users` is a rename of nothing, not a drop
+plus a create (which would generate a migration that destroys the table).
 """
 
 from __future__ import annotations
 
 import re
 import sqlite3
+import time
 
 import db
 
@@ -20,12 +25,12 @@ BLOCKED_DDL = re.compile(
     r"\b(attach|detach|pragma|vacuum|load_extension|reindex|analyze)\b",
     re.IGNORECASE,
 )
-DDL_NOISE = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|--[^\n]*|/\*.*?\*/", re.DOTALL)
+DDL_TIMEOUT_SECONDS = 5.0
 
 
 def _safe_ddl(ddl: str) -> None:
     """The schema is built in memory, but ATTACH/VACUUM can still touch disk."""
-    bare = DDL_NOISE.sub("", ddl)
+    bare = db.strip_sql_noise(ddl)
     match = BLOCKED_DDL.search(bare)
     if match:
         raise ValueError(f"'{match.group(1)}' is not allowed in a schema script")
@@ -56,9 +61,15 @@ _DDL_ACTIONS = {
 }
 if hasattr(sqlite3, "SQLITE_RECURSIVE"):
     _DDL_ACTIONS.add(sqlite3.SQLITE_RECURSIVE)  # type: ignore[attr-defined]
+if hasattr(sqlite3, "SQLITE_REINDEX"):
+    # Fired internally by CREATE INDEX itself; without it every indexed
+    # schema script is rejected as "not authorized".
+    _DDL_ACTIONS.add(sqlite3.SQLITE_REINDEX)  # type: ignore[attr-defined]
 
 
 def _ddl_authorizer(action, arg1, arg2, dbname, trigger):  # type: ignore[no-untyped-def]
+    if db.function_blocked(action, arg2):
+        return sqlite3.SQLITE_DENY
     return sqlite3.SQLITE_OK if action in _DDL_ACTIONS else sqlite3.SQLITE_DENY
 
 
@@ -66,7 +77,8 @@ def _quote(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
 
 
-def _introspect(conn: sqlite3.Connection) -> dict[str, dict]:
+def _introspect(conn: sqlite3.Connection) -> dict:
+    """Tables keyed by lower-cased name, plus view/trigger name lists."""
     tables: dict[str, dict] = {}
 
     rows = conn.execute(
@@ -88,8 +100,18 @@ def _introspect(conn: sqlite3.Connection) -> dict[str, dict]:
             })
 
         indexes = []
+        constraint_columns: set[str] = set()
         for index in conn.execute(f"PRAGMA index_list({_quote(name)})"):
             index_name = index["name"]
+            columns_in_index = [
+                info["name"] for info in conn.execute(f"PRAGMA index_info({_quote(index_name)})")
+            ]
+            origin = index["origin"] if "origin" in index.keys() else "c"
+            if origin in ("u", "pk"):
+                # UNIQUE / PRIMARY KEY autoindex: the constraint lives in the
+                # CREATE TABLE text, but remember which columns carry it so
+                # ADD COLUMN can warn (sqlite cannot add one in place).
+                constraint_columns.update(col.lower() for col in columns_in_index if col)
             index_sql = conn.execute(
                 "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
                 (index_name,),
@@ -98,26 +120,56 @@ def _introspect(conn: sqlite3.Connection) -> dict[str, dict]:
                 # automatic index for a UNIQUE/PK constraint; its definition is
                 # part of the table statement, so skip it here.
                 continue
-            columns_in_index = [
-                info["name"] for info in conn.execute(f"PRAGMA index_info({_quote(index_name)})")
+            xinfo = [
+                (
+                    (info["name"] or "").lower(),
+                    int(info["desc"] or 0),
+                    (info["coll"] or "").lower(),
+                )
+                for info in conn.execute(f"PRAGMA index_xinfo({_quote(index_name)})")
+                if info["key"]
             ]
+            partial = bool(index["partial"]) if "partial" in index.keys() else False
             indexes.append({
                 "name": index_name,
                 "columns": columns_in_index,
                 "unique": bool(index["unique"]),
+                "partial": partial,
+                "xinfo": xinfo,
                 "sql": index_sql["sql"],
             })
 
-        tables[name] = {"name": name, "sql": row["sql"], "columns": columns, "indexes": indexes}
+        tables[name.lower()] = {
+            "name": name,
+            "sql": row["sql"],
+            "columns": columns,
+            "indexes": indexes,
+            "constraint_columns": sorted(constraint_columns),
+        }
 
-    return tables
+    def names(kind: str) -> list[str]:
+        return [
+            found["name"]
+            for found in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = ? AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                (kind,),
+            )
+        ]
+
+    return {"tables": tables, "views": names("view"), "triggers": names("trigger")}
 
 
-def introspect_sql(ddl: str) -> dict[str, dict]:
+def introspect_sql(ddl: str) -> dict:
     _safe_ddl(ddl)
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
     conn.set_authorizer(_ddl_authorizer)
+    deadline = time.perf_counter() + DDL_TIMEOUT_SECONDS
+
+    def handler() -> int:
+        return 1 if time.perf_counter() > deadline else 0
+
+    conn.set_progress_handler(handler, 10_000)
     try:
         conn.executescript(ddl)
         conn.set_authorizer(None)
@@ -126,7 +178,7 @@ def introspect_sql(ddl: str) -> dict[str, dict]:
         conn.close()
 
 
-def introspect_current() -> dict[str, dict]:
+def introspect_current() -> dict:
     with db.connect(readonly=True) as conn:
         return _introspect(conn)
 
@@ -153,27 +205,69 @@ def _column_definition(column: dict) -> str:
     return " ".join(parts)
 
 
+def _norm_type(declared: str) -> str:
+    """Affinity-level comparison: VARCHAR(10) and VARCHAR(20) are the same
+    type to sqlite, and so are `DOUBLE  PRECISION` and `DOUBLE PRECISION`."""
+    without_size = re.sub(r"\(.*?\)", "", (declared or "").upper())
+    return re.sub(r"\s+", " ", without_size).strip()
+
+
+def _norm_default(value) -> str:  # type: ignore[no-untyped-def]
+    if value is None:
+        return ""
+    text = re.sub(r"\s+", " ", str(value)).strip()
+    text = re.sub(r'"([^"]*)"', r"'\1'", text)
+    if text.startswith("(") and text.endswith(")"):
+        text = text[1:-1].strip()
+    return text
+
+
 def _signature(index: dict) -> tuple:
-    return (bool(index["unique"]), tuple(index["columns"]))
+    """Full index identity: uniqueness, partial-ness, and per-column
+    direction/collation. Two indexes that differ only in DESC or a WHERE
+    clause used to compare equal and their diff silently vanished."""
+    xinfo = index.get("xinfo")
+    if xinfo:
+        columns = tuple(xinfo)
+    else:
+        columns = tuple((str(name).lower(), 0, "") for name in index["columns"])
+    return (bool(index.get("unique")), bool(index.get("partial")), columns)
 
 
-def _index_lookup(table: dict) -> dict[tuple, dict]:
-    return {_signature(index): index for index in table["indexes"]}
+def _index_lookup(table: dict) -> dict[tuple, list[dict]]:
+    lookup: dict[tuple, list[dict]] = {}
+    for index in table["indexes"]:
+        lookup.setdefault(_signature(index), []).append(index)
+    return lookup
 
 
-def diff(left: dict[str, dict], right: dict[str, dict]) -> dict:
-    added_tables = [name for name in right if name not in left]
-    removed_tables = [name for name in left if name not in right]
-    shared = [name for name in left if name in right]
+def _unwrap(schema: dict) -> tuple[dict[str, dict], list[str], list[str]]:
+    if "tables" in schema:
+        return schema["tables"], schema.get("views", []), schema.get("triggers", [])
+    return schema, [], []
 
-    changes = {"added_tables": added_tables, "removed_tables": removed_tables, "tables": []}
+
+def diff(left: dict, right: dict) -> dict:
+    left_tables, left_views, left_triggers = _unwrap(left)
+    right_tables, right_views, right_triggers = _unwrap(right)
+
+    added_keys = [key for key in right_tables if key not in left_tables]
+    removed_keys = [key for key in left_tables if key not in right_tables]
+    shared_keys = [key for key in left_tables if key in right_tables]
+
+    changes = {
+        "added_tables": [right_tables[key]["name"] for key in added_keys],
+        "removed_tables": [left_tables[key]["name"] for key in removed_keys],
+        "tables": [],
+    }
     up: list[dict] = []
     down: list[dict] = []
     warnings: list[str] = []
     rebuilds: list[str] = []
 
-    for name in added_tables:
-        table = right[name]
+    for key in added_keys:
+        table = right_tables[key]
+        name = table["name"]
         create = table["sql"].strip().rstrip(";")
         if re.match(r"CREATE TABLE\s+IF NOT EXISTS", create, re.IGNORECASE):
             statement = create
@@ -184,8 +278,9 @@ def diff(left: dict[str, dict], right: dict[str, dict]) -> dict:
             up.append({"sql": index["sql"].strip().rstrip(";") + ";", "destructive": False, "note": "new index"})
         down.insert(0, {"sql": f"DROP TABLE IF EXISTS {_quote(name)};", "destructive": True, "note": "rollback new table"})
 
-    for name in removed_tables:
-        table = left[name]
+    for key in removed_keys:
+        table = left_tables[key]
+        name = table["name"]
         up.append({"sql": f"DROP TABLE IF EXISTS {_quote(name)};", "destructive": True, "note": "table removed"})
         warnings.append(f"table {name} is dropped; its data is lost")
         recreate = [{"sql": table["sql"].strip().rstrip(";") + ";", "destructive": False, "note": "recreate table"}]
@@ -195,38 +290,54 @@ def diff(left: dict[str, dict], right: dict[str, dict]) -> dict:
         ]
         down[0:0] = recreate
 
-    for name in shared:
-        left_table = left[name]
-        right_table = right[name]
-        left_columns = {column["name"]: column for column in left_table["columns"]}
-        right_columns = {column["name"]: column for column in right_table["columns"]}
+    for key in shared_keys:
+        left_table = left_tables[key]
+        right_table = right_tables[key]
+        name = right_table["name"]
+        left_columns = {column["name"].lower(): column for column in left_table["columns"]}
+        right_columns = {column["name"].lower(): column for column in right_table["columns"]}
 
-        added_columns = [column for column in right_table["columns"] if column["name"] not in left_columns]
-        removed_columns = [column for column in left_table["columns"] if column["name"] not in right_columns]
+        added_columns = [
+            column for column in right_table["columns"] if column["name"].lower() not in left_columns
+        ]
+        removed_columns = [
+            column for column in left_table["columns"] if column["name"].lower() not in right_columns
+        ]
         changed_columns = []
 
         for column in right_table["columns"]:
-            if column["name"] not in left_columns:
+            before = left_columns.get(column["name"].lower())
+            if before is None:
                 continue
-            before = left_columns[column["name"]]
             differences = []
-            if before["type"] != column["type"]:
+            if _norm_type(before["type"]) != _norm_type(column["type"]):
                 differences.append(f"type {before['type'] or '?'} -> {column['type'] or '?'}")
             if before["notnull"] != column["notnull"]:
                 differences.append("nullability changed")
-            if (before["default"] or "") != (column["default"] or ""):
+            if _norm_default(before["default"]) != _norm_default(column["default"]):
                 differences.append(f"default {before['default']} -> {column['default']}")
-            if bool(before["pk"]) != bool(column["pk"]):
+            if before["pk"] != column["pk"]:
+                # pk is the 1-based position in the key: PRIMARY KEY(a,b)
+                # becoming PRIMARY KEY(b,a) must show up here.
                 differences.append("primary key changed")
             if differences:
                 changed_columns.append({"name": column["name"], "differences": differences})
 
         left_indexes = _index_lookup(left_table)
         right_indexes = _index_lookup(right_table)
-        added_indexes = [index for signature, index in right_indexes.items() if signature not in left_indexes]
-        removed_indexes = [index for signature, index in left_indexes.items() if signature not in right_indexes]
+        added_indexes: list[dict] = []
+        removed_indexes: list[dict] = []
+        for signature, group in right_indexes.items():
+            extra = group[len(left_indexes.get(signature, [])):]
+            added_indexes.extend(extra)
+        for signature, group in left_indexes.items():
+            extra = group[len(right_indexes.get(signature, [])):]
+            removed_indexes.extend(extra)
 
-        definition_changed = (left_table["sql"] or "").strip() != (right_table["sql"] or "").strip()
+        def _norm_sql(sql: str | None) -> str:
+            return re.sub(r"\s+", " ", (sql or "")).strip().rstrip(";").upper()
+
+        definition_changed = _norm_sql(left_table["sql"]) != _norm_sql(right_table["sql"])
         if definition_changed and not (
             added_columns or removed_columns or changed_columns or added_indexes or removed_indexes
         ):
@@ -271,11 +382,16 @@ def diff(left: dict[str, dict], right: dict[str, dict]) -> dict:
             })
             warnings.append(f'{name}.{column["name"]} is dropped; its data is lost')
 
+        constraint_columns = {col.lower() for col in right_table.get("constraint_columns", [])}
         for column in added_columns:
             if column["notnull"] and column["default"] is None:
                 warnings.append(
                     f'{name}.{column["name"]}: NOT NULL without a default cannot be added to a non-empty table'
                 )
+            if column["name"].lower() in constraint_columns:
+                # ADD COLUMN cannot carry a UNIQUE/PK constraint, so the
+                # generated script silently loses it. Say so.
+                rebuilds.append(f'{name}.{column["name"]}: UNIQUE/PRIMARY KEY constraint')
             table_up.append({
                 "sql": f"ALTER TABLE {_quote(name)} ADD COLUMN {_column_definition(column)};",
                 "destructive": False,
@@ -323,6 +439,21 @@ def diff(left: dict[str, dict], right: dict[str, dict]) -> dict:
                 f'{name}.{column["name"]}: ' + ", ".join(column["differences"])
             )
 
+    if set(left_views) != set(right_views):
+        warnings.append(
+            "views differ "
+            f"(added: {sorted(set(right_views) - set(left_views)) or 'none'}; "
+            f"removed: {sorted(set(left_views) - set(right_views)) or 'none'}); "
+            "this diff covers tables only, review views by hand"
+        )
+    if set(left_triggers) != set(right_triggers):
+        warnings.append(
+            "triggers differ "
+            f"(added: {sorted(set(right_triggers) - set(left_triggers)) or 'none'}; "
+            f"removed: {sorted(set(left_triggers) - set(right_triggers)) or 'none'}); "
+            "this diff covers tables only, review triggers by hand"
+        )
+
     if rebuilds:
         warnings.append(
             "SQLite cannot change these in place; a table rebuild (create new table, copy rows, rename) is required: "
@@ -342,6 +473,6 @@ def compare(left_ddl: str | None, right_ddl: str | None) -> dict:
     left = introspect_current() if not left_ddl or not left_ddl.strip() else introspect_sql(left_ddl)
     right = introspect_current() if not right_ddl or not right_ddl.strip() else introspect_sql(right_ddl)
     result = diff(left, right)
-    result["left_tables"] = sorted(left)
-    result["right_tables"] = sorted(right)
+    result["left_tables"] = sorted(table["name"] for table in _unwrap(left)[0].values())
+    result["right_tables"] = sorted(table["name"] for table in _unwrap(right)[0].values())
     return result

@@ -90,11 +90,63 @@ _ALLOWED_ACTIONS = {
 if hasattr(sqlite3, "SQLITE_RECURSIVE"):
     _ALLOWED_ACTIONS.add(sqlite3.SQLITE_RECURSIVE)  # type: ignore[attr-defined]
 
+# Functions that reach outside the database. They are unavailable in a stock
+# CPython build today, but deny them by name so a different build cannot
+# turn a read-only connection into filesystem access.
+BLOCKED_FUNCTIONS = {"load_extension", "readfile", "writefile", "edit", "fts3_tokenizer"}
+
+
+def function_blocked(action, arg2) -> bool:  # type: ignore[no-untyped-def]
+    return action == sqlite3.SQLITE_FUNCTION and (arg2 or "").lower() in BLOCKED_FUNCTIONS
+
 
 def _readonly_authorizer(action, arg1, arg2, dbname, trigger):  # type: ignore[no-untyped-def]
     """Second line of defence for user SQL: even if validation misses something,
     this connection cannot attach databases, write, or run pragmas."""
+    if function_blocked(action, arg2):
+        return sqlite3.SQLITE_DENY
     return sqlite3.SQLITE_OK if action in _ALLOWED_ACTIONS else sqlite3.SQLITE_DENY
+
+
+def strip_sql_noise(sql: str) -> str:
+    """Replace literals, quoted identifiers and comments with single spaces.
+
+    One left-to-right pass, so a `--` inside a string stays a string and a
+    `/**/` between keywords becomes a separator instead of gluing tokens
+    together (`DELETE/**/FROM` must not become `DELETEFROM`).
+    """
+    out: list[str] = []
+    index = 0
+    length = len(sql)
+    while index < length:
+        char = sql[index]
+        if char in ("'", '"', "`"):
+            index += 1
+            while index < length:
+                if sql[index] == char:
+                    if index + 1 < length and sql[index + 1] == char:
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            out.append(" ")
+        elif char == "[":
+            end = sql.find("]", index + 1)
+            index = length if end == -1 else end + 1
+            out.append(" ")
+        elif sql.startswith("--", index):
+            end = sql.find("\n", index)
+            index = length if end == -1 else end
+            out.append(" ")
+        elif sql.startswith("/*", index):
+            end = sql.find("*/", index + 2)
+            index = length if end == -1 else end + 2
+            out.append(" ")
+        else:
+            out.append(char)
+            index += 1
+    return "".join(out)
 
 
 def init() -> None:
